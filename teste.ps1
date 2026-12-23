@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 
 $agora = (Get-Date).ToString('dd/MM/yyyy HH:mm:ss')
-$mensagem = "Teste Gestec Desk OK! Maquina: $env:COMPUTERNAME ($agora)"
+$mensagem = "Hello my friend Maquina: $env:COMPUTERNAME ($agora)"
 
 $msgExe = @(
   "$env:SystemRoot\System32\msg.exe",
