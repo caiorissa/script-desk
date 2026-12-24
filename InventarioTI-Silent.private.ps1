@@ -2801,35 +2801,47 @@ try {
     if ($CostCenterUser) { $inventory.LoggedOnUser = $CostCenterUser; if ($inventory.PSObject.Properties['InteractiveUser']) { $inventory.InteractiveUser.Account = $CostCenterUser } }
     # Modo silencioso: sem correspondência exata por serial/tag/patrimônio, cadastra novo registro,
     # ignorando candidatos de mesmo modelo sem serial (a interface continua pedindo conferência).
-    $plan = New-NotionSyncPlan $context $inventory -ConfirmNew
+    # Modo silencioso: sem correspondência exata por serial/tag/patrimônio, cadastra novo registro,
+    # ignorando candidatos de mesmo modelo sem serial (a interface continua pedindo conferência).
+    function New-SilentPlan([hashtable]$Overrides) {
+        if ($script:SilentReregistrationAuthorization) { return New-NotionSyncPlan $context $inventory -Overrides $Overrides -ConfirmNew -ReregistrationAuthorization $script:SilentReregistrationAuthorization }
+        return New-NotionSyncPlan $context $inventory -Overrides $Overrides -ConfirmNew
+    }
+    $script:SilentReregistrationAuthorization = $null
+    $silentOverrides = @{}
+    $plan = New-SilentPlan $silentOverrides
     $result.Reregistration = $null
+    $priorLocations = @()
     if ($plan.State -eq 'PriorRegistration') {
         # Cadastro anterior no diário local: só recadastra se a API confirmar que todos os registros anteriores estão arquivados/na lixeira.
         $review = Get-NotionRegistrationReview $context $inventory
-        $prior = @(Get-NotionField $review 'PriorRecords' @() | Where-Object { $_ } | ForEach-Object { [ordered]@{ PageId=$_.PageId; State=$_.State } })
-        $result.Reregistration = [ordered]@{ ReviewState=$review.State; PriorRecords=$prior; Authorized=$false }
+        $priorRecords = @(foreach ($record in (Get-NotionField $review 'PriorRecords' @())) { if ($record) { $record } })
+        $result.Reregistration = [ordered]@{ ReviewState=$review.State; PriorRecords=@(foreach ($record in $priorRecords) { [ordered]@{ PageId=[string]$record.PageId; State=[string]$record.State } }); Authorized=$false }
         if ($review.State -eq 'RegistrationReviewReady') {
             $authorization = New-NotionReregistrationAuthorization $context $inventory $review -Authorize -ReviewCode $review.ReviewCode
             if ($authorization.State -eq 'ReregistrationAuthorized') {
-                $plan = New-NotionSyncPlan $context $inventory -ConfirmNew -ReregistrationAuthorization $authorization.Authorization
+                $script:SilentReregistrationAuthorization = $authorization.Authorization
+                $plan = New-SilentPlan $silentOverrides
                 $result.Reregistration.Authorized = $true
+                foreach ($record in $priorRecords) {
+                    try { $priorPage = Get-NotionPage $context ([guid][string]$record.PageId) -IncludeInactive; if ($priorPage.State -eq 'Ready') { $loc = (Get-NotionPropertyText $priorPage.Page 'Localização').Trim(); if ($loc) { $priorLocations += $loc } } } catch { }
+                }
             } else { $result.Reregistration.AuthorizationState = $authorization.State }
         }
     }
-    # Padrões do modo silencioso para cadastro novo: Status "Em uso" e Responsável identificado pelo usuário do Windows.
+    # Padrões do modo silencioso para cadastro novo:
+    # Status "Em uso"; Responsável identificado pelo usuário do Windows; Localização do cadastro anterior arquivado, se única.
     $silentDefaults = [ordered]@{}
-    if ($plan.State -in @('ValidationError','PendingOption') -and (Get-NotionField $plan 'Operation' '') -eq 'Create') {
+    for ($attempt = 0; $attempt -lt 3 -and $plan.State -in @('ValidationError','PendingOption') -and (Get-NotionField $plan 'Operation' '') -eq 'Create'; $attempt++) {
         $pendingList = @(Get-NotionField $plan 'PendingOptions' @() | Where-Object { $_ })
-        $statusPending = @($pendingList | Where-Object { $_.Property -eq 'Status' -and $_.Reason -eq 'Required' })
-        if ($statusPending.Count -eq 1 -and @($schema.Options['Status'] | Where-Object { $_.name -ceq 'Em uso' }).Count -eq 1) { $silentDefaults['Status'] = 'Em uso' }
-        $respPending = @($pendingList | Where-Object { $_.Property -eq 'Responsável' -and $_.Reason -eq 'Required' })
+        $added = $false
+        if (@($pendingList | Where-Object { $_.Property -eq 'Status' -and $_.Reason -eq 'Required' }).Count -eq 1 -and -not $silentOverrides.ContainsKey('Status') -and @($schema.Options['Status'] | Where-Object { $_.name -ceq 'Em uso' }).Count -eq 1) { $silentOverrides['Status'] = 'Em uso'; $silentDefaults['Status'] = 'Em uso'; $added = $true }
         $respInfo = Get-NotionField $plan 'ResponsibleIdentification'
-        if ($respPending.Count -eq 1 -and $respInfo -and $respInfo.State -eq 'Matched' -and $respInfo.IdentifiedName) { $silentDefaults['Responsible'] = [string]$respInfo.IdentifiedName }
-        if ($silentDefaults.Count -gt 0) {
-            $reauth = Get-NotionField $plan 'ReregistrationAuthorization'
-            if ($reauth) { $plan = New-NotionSyncPlan $context $inventory -Overrides $silentDefaults -ConfirmNew -ReregistrationAuthorization $reauth }
-            else { $plan = New-NotionSyncPlan $context $inventory -Overrides $silentDefaults -ConfirmNew }
-        }
+        if (@($pendingList | Where-Object { $_.Property -eq 'Responsável' -and $_.Reason -eq 'Required' }).Count -eq 1 -and -not $silentOverrides.ContainsKey('Responsible') -and $respInfo -and $respInfo.State -eq 'Matched' -and $respInfo.IdentifiedName) { $silentOverrides['Responsible'] = [string]$respInfo.IdentifiedName; $silentDefaults['Responsible'] = [string]$respInfo.IdentifiedName; $added = $true }
+        $uniqueLocations = @($priorLocations | Select-Object -Unique)
+        if (@($pendingList | Where-Object { $_.Property -eq 'Localização' -and $_.Reason -eq 'Required' }).Count -eq 1 -and -not $silentOverrides.ContainsKey('Location') -and $uniqueLocations.Count -eq 1 -and @($schema.Options['Localização'] | Where-Object { $_.name -ceq $uniqueLocations[0] }).Count -eq 1) { $silentOverrides['Location'] = $uniqueLocations[0]; $silentDefaults['Location'] = $uniqueLocations[0] + ' (do cadastro anterior arquivado)'; $added = $true }
+        if (-not $added) { break }
+        $plan = New-SilentPlan $silentOverrides
     }
     $result.SilentDefaults = $silentDefaults
     $planCostCenter = Get-NotionField $plan 'CostCenterResolution'
