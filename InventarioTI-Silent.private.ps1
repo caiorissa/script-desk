@@ -1,4 +1,4 @@
-﻿#requires -Version 5.1
+#requires -Version 5.1
 # Inventário TI Tecnoplanta - execução silenciosa em arquivo único (gerado por scripts\Build-InventarioSilent.ps1).
 # Não edite este arquivo; altere os módulos em src\ e gere novamente.
 [CmdletBinding()]
@@ -2799,7 +2799,39 @@ try {
     if ($schema.State -ne 'Ready') { $result.State = $schema.State; $result.Message = 'Esquema do Notion indisponível ou incompatível.'; Write-SilentResult ([pscustomobject]$result) 1 }
 
     if ($CostCenterUser) { $inventory.LoggedOnUser = $CostCenterUser; if ($inventory.PSObject.Properties['InteractiveUser']) { $inventory.InteractiveUser.Account = $CostCenterUser } }
-    $plan = New-NotionSyncPlan $context $inventory
+    # Modo silencioso: sem correspondência exata por serial/tag/patrimônio, cadastra novo registro,
+    # ignorando candidatos de mesmo modelo sem serial (a interface continua pedindo conferência).
+    $plan = New-NotionSyncPlan $context $inventory -ConfirmNew
+    $result.Reregistration = $null
+    if ($plan.State -eq 'PriorRegistration') {
+        # Cadastro anterior no diário local: só recadastra se a API confirmar que todos os registros anteriores estão arquivados/na lixeira.
+        $review = Get-NotionRegistrationReview $context $inventory
+        $prior = @(Get-NotionField $review 'PriorRecords' @() | Where-Object { $_ } | ForEach-Object { [ordered]@{ PageId=$_.PageId; State=$_.State } })
+        $result.Reregistration = [ordered]@{ ReviewState=$review.State; PriorRecords=$prior; Authorized=$false }
+        if ($review.State -eq 'RegistrationReviewReady') {
+            $authorization = New-NotionReregistrationAuthorization $context $inventory $review -Authorize -ReviewCode $review.ReviewCode
+            if ($authorization.State -eq 'ReregistrationAuthorized') {
+                $plan = New-NotionSyncPlan $context $inventory -ConfirmNew -ReregistrationAuthorization $authorization.Authorization
+                $result.Reregistration.Authorized = $true
+            } else { $result.Reregistration.AuthorizationState = $authorization.State }
+        }
+    }
+    # Padrões do modo silencioso para cadastro novo: Status "Em uso" e Responsável identificado pelo usuário do Windows.
+    $silentDefaults = [ordered]@{}
+    if ($plan.State -in @('ValidationError','PendingOption') -and (Get-NotionField $plan 'Operation' '') -eq 'Create') {
+        $pendingList = @(Get-NotionField $plan 'PendingOptions' @() | Where-Object { $_ })
+        $statusPending = @($pendingList | Where-Object { $_.Property -eq 'Status' -and $_.Reason -eq 'Required' })
+        if ($statusPending.Count -eq 1 -and @($schema.Options['Status'] | Where-Object { $_.name -ceq 'Em uso' }).Count -eq 1) { $silentDefaults['Status'] = 'Em uso' }
+        $respPending = @($pendingList | Where-Object { $_.Property -eq 'Responsável' -and $_.Reason -eq 'Required' })
+        $respInfo = Get-NotionField $plan 'ResponsibleIdentification'
+        if ($respPending.Count -eq 1 -and $respInfo -and $respInfo.State -eq 'Matched' -and $respInfo.IdentifiedName) { $silentDefaults['Responsible'] = [string]$respInfo.IdentifiedName }
+        if ($silentDefaults.Count -gt 0) {
+            $reauth = Get-NotionField $plan 'ReregistrationAuthorization'
+            if ($reauth) { $plan = New-NotionSyncPlan $context $inventory -Overrides $silentDefaults -ConfirmNew -ReregistrationAuthorization $reauth }
+            else { $plan = New-NotionSyncPlan $context $inventory -Overrides $silentDefaults -ConfirmNew }
+        }
+    }
+    $result.SilentDefaults = $silentDefaults
     $planCostCenter = Get-NotionField $plan 'CostCenterResolution'
     if ($planCostCenter) { $result.CostCenter.PlanState = $planCostCenter.State }
     $result.Plan = [ordered]@{ State=$plan.State; Operation=[string](Get-NotionField $plan 'Operation' ''); PageId=[string](Get-NotionField $plan 'PageId' ''); Message=[string](Get-NotionField $plan 'Message' ''); Changes=@(Get-NotionField $plan 'Changes' @() | Where-Object { $_ } | ForEach-Object { [ordered]@{ Property=$_.Property; Before=$_.Before; After=$_.After; Origin=$_.Origin; ChangeType=$_.ChangeType } }); PendingOptions=@(Get-NotionField $plan 'PendingOptions' @() | Where-Object { $_ }) }
